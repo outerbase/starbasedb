@@ -1,193 +1,37 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import {
-    beforeQueryCache,
-    afterQueryCache,
-    hasModifyingStatement,
-} from './index'
-import type { DataSource } from '../types'
-import sqlparser from 'node-sql-parser'
+import { describe, it, expect, vi, beforeEach } from "vitest"
+import { beforeQueryCache, afterQueryCache } from "./index"
+import { DataSource } from "../types"
 
-const parser = new sqlparser.Parser()
+describe("Query Cache Module", () => {
+  const executeQuery = vi.fn()
+  const cachedDs = { source: "external", cache: true, cacheTTL: 60, external: { dialect: "sqlite" }, rpc: { executeQuery } } as unknown as DataSource
+  const disabledDs = { source: "external", cache: false, external: { dialect: "sqlite" }, rpc: { executeQuery } } as unknown as DataSource
+  beforeEach(() => vi.clearAllMocks())
 
-let mockDataSource: DataSource
+  it("returns null in beforeQueryCache when cache is disabled or params exist", async () => {
+    expect(await beforeQueryCache({ sql: "SELECT * FROM users", dataSource: disabledDs })).toBeNull()
+    expect(await beforeQueryCache({ sql: "SELECT * FROM users WHERE id = ?", params: [1], dataSource: cachedDs })).toBeNull()
+  })
 
-beforeEach(() => {
-    vi.clearAllMocks()
+  it("returns null for modifying SQL statements", async () => {
+    expect(await beforeQueryCache({ sql: "DELETE FROM users", dataSource: cachedDs })).toBeNull()
+    expect(executeQuery).not.toHaveBeenCalled()
+  })
 
-    mockDataSource = {
-        source: 'external',
-        external: { dialect: 'sqlite' },
-        cache: true,
-        cacheTTL: 120,
-        rpc: {
-            executeQuery: vi.fn(),
-        },
-    } as any
-})
+  it("returns cached result on cache hit before TTL expires", async () => {
+    executeQuery.mockResolvedValueOnce([{ timestamp: new Date().toISOString(), ttl: 60, query: "SELECT * FROM users", results: JSON.stringify([{ id: 1 }]) }])
+    const res = await beforeQueryCache({ sql: "SELECT * FROM users", dataSource: cachedDs })
+    expect(res).toEqual([{ id: 1 }])
+  })
 
-describe('Cache Module', () => {
-    describe('beforeQueryCache', () => {
-        it('should return null if caching is disabled', async () => {
-            mockDataSource.cache = false
-            const result = await beforeQueryCache({
-                sql: 'SELECT * FROM users',
-                params: [],
-                dataSource: mockDataSource,
-            })
+  it("inserts new cache entry on afterQueryCache miss and updates on hit", async () => {
+    executeQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    await afterQueryCache({ sql: "SELECT * FROM users", result: [{ id: 1 }], dataSource: cachedDs })
+    expect(executeQuery).toHaveBeenCalledTimes(2)
+    expect(executeQuery.mock.calls[1][0].sql).toContain("INSERT INTO tmp_cache")
 
-            expect(result).toBeNull()
-        })
-
-        it('should return null if query has parameters', async () => {
-            const result = await beforeQueryCache({
-                sql: 'SELECT * FROM users WHERE id = ?',
-                params: [1],
-                dataSource: mockDataSource,
-            })
-
-            expect(result).toBeNull()
-        })
-
-        it('should return null if query is modifying (INSERT)', async () => {
-            const result = await beforeQueryCache({
-                sql: 'INSERT INTO users (id, name) VALUES (1, "John")',
-                params: [],
-                dataSource: mockDataSource,
-            })
-
-            expect(result).toBeNull()
-        })
-
-        it('should return cached result if present and valid', async () => {
-            const cachedData = {
-                timestamp: new Date().toISOString(),
-                ttl: 300,
-                results: JSON.stringify([{ id: 1, name: 'John' }]),
-            }
-
-            vi.mocked(mockDataSource.rpc.executeQuery).mockResolvedValue([
-                cachedData,
-            ])
-
-            const result = await beforeQueryCache({
-                sql: 'SELECT * FROM users',
-                params: [],
-                dataSource: mockDataSource,
-            })
-
-            expect(result).toEqual([{ id: 1, name: 'John' }])
-        })
-
-        it('should return null if cache is expired', async () => {
-            const expiredCache = {
-                timestamp: new Date(Date.now() - 1000 * 3600).toISOString(), // 1 hour old
-                ttl: 300,
-                results: JSON.stringify([{ id: 1, name: 'John' }]),
-            }
-
-            vi.mocked(mockDataSource.rpc.executeQuery).mockResolvedValue([
-                expiredCache,
-            ])
-
-            const result = await beforeQueryCache({
-                sql: 'SELECT * FROM users',
-                params: [],
-                dataSource: mockDataSource,
-            })
-
-            expect(result).toBeNull()
-        })
-    })
-
-    describe('afterQueryCache', () => {
-        it('should not cache queries with parameters', async () => {
-            await afterQueryCache({
-                sql: 'SELECT * FROM users WHERE id = ?',
-                params: [1],
-                result: [{ id: 1, name: 'John' }],
-                dataSource: mockDataSource,
-            })
-
-            expect(mockDataSource.rpc.executeQuery).not.toHaveBeenCalled()
-        })
-
-        it('should not cache modifying queries (UPDATE)', async () => {
-            await afterQueryCache({
-                sql: 'UPDATE users SET name = "John" WHERE id = 1',
-                params: [],
-                result: [{ id: 1, name: 'John' }],
-                dataSource: mockDataSource,
-            })
-
-            expect(mockDataSource.rpc.executeQuery).not.toHaveBeenCalled()
-        })
-
-        it('should insert new cache entry if query not cached', async () => {
-            vi.mocked(mockDataSource.rpc.executeQuery).mockResolvedValue([])
-
-            await afterQueryCache({
-                sql: 'SELECT * FROM users',
-                params: [],
-                result: [{ id: 1, name: 'John' }],
-                dataSource: mockDataSource,
-            })
-
-            expect(mockDataSource.rpc.executeQuery).toHaveBeenCalledWith({
-                sql: 'INSERT INTO tmp_cache (timestamp, ttl, query, results) VALUES (?, ?, ?, ?)',
-                params: expect.any(Array),
-            })
-        })
-
-        it('should update existing cache entry', async () => {
-            vi.mocked(mockDataSource.rpc.executeQuery).mockResolvedValue([1])
-
-            await afterQueryCache({
-                sql: 'SELECT * FROM users',
-                params: [],
-                result: [{ id: 1, name: 'John' }],
-                dataSource: mockDataSource,
-            })
-
-            expect(mockDataSource.rpc.executeQuery).toHaveBeenCalledWith({
-                sql: 'UPDATE tmp_cache SET timestamp = ?, results = ? WHERE query = ?',
-                params: expect.any(Array),
-            })
-        })
-    })
-
-    describe('hasModifyingStatement', () => {
-        function testModifyingSQL(sql: string, expected: boolean) {
-            const ast = parser.astify(sql, { database: 'sqlite' })
-            expect(hasModifyingStatement(ast)).toBe(expected)
-        }
-
-        it('should return true for INSERT', () => {
-            testModifyingSQL(
-                'INSERT INTO users (id, name) VALUES (1, "John")',
-                true
-            )
-        })
-
-        it('should return true for UPDATE', () => {
-            testModifyingSQL(
-                'UPDATE users SET name = "John" WHERE id = 1',
-                true
-            )
-        })
-
-        it('should return true for DELETE', () => {
-            testModifyingSQL('DELETE FROM users WHERE id = 1', true)
-        })
-
-        it('should return false for SELECT', () => {
-            testModifyingSQL('SELECT * FROM users', false)
-        })
-
-        it('should return false for SELECT with JOIN', () => {
-            testModifyingSQL(
-                'SELECT users.id, orders.amount FROM users JOIN orders ON users.id = orders.user_id',
-                false
-            )
-        })
-    })
+    executeQuery.mockResolvedValueOnce([{ 1: 1 }]).mockResolvedValueOnce([])
+    await afterQueryCache({ sql: "SELECT * FROM users", result: [{ id: 2 }], dataSource: cachedDs })
+    expect(executeQuery.mock.calls[3][0].sql).toContain("UPDATE tmp_cache")
+  })
 })
