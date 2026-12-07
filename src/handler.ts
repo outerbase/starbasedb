@@ -9,6 +9,7 @@ import { createResponse, QueryRequest, QueryTransactionRequest } from './utils'
 import { dumpDatabaseRoute } from './export/dump'
 import { exportTableToJsonRoute } from './export/json'
 import { exportTableToCsvRoute } from './export/csv'
+import { parseExportOptionsFromUrl } from './export'
 import { importDumpRoute } from './import/dump'
 import { importTableFromJsonRoute } from './import/json'
 import { importTableFromCsvRoute } from './import/csv'
@@ -120,8 +121,9 @@ export class StarbaseDB {
         }
 
         if (this.getFeature('export')) {
-            this.app.get('/export/dump', this.isInternalSource, async () => {
-                return dumpDatabaseRoute(this.dataSource, this.config)
+            this.app.get('/export/dump', this.isInternalSource, async (c) => {
+                const options = parseExportOptionsFromUrl(new URL(c.req.url))
+                return dumpDatabaseRoute(this.dataSource, this.config, options)
             })
 
             this.app.get(
@@ -130,10 +132,14 @@ export class StarbaseDB {
                 this.hasTableName,
                 async (c) => {
                     const tableName = c.req.valid('param').tableName
+                    const options = parseExportOptionsFromUrl(
+                        new URL(c.req.url)
+                    )
                     return exportTableToJsonRoute(
                         tableName,
                         this.dataSource,
-                        this.config
+                        this.config,
+                        options
                     )
                 }
             )
@@ -144,10 +150,14 @@ export class StarbaseDB {
                 this.hasTableName,
                 async (c) => {
                     const tableName = c.req.valid('param').tableName
+                    const options = parseExportOptionsFromUrl(
+                        new URL(c.req.url)
+                    )
                     return exportTableToCsvRoute(
                         tableName,
                         this.dataSource,
-                        this.config
+                        this.config,
+                        options
                     )
                 }
             )
