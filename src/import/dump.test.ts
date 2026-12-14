@@ -1,214 +1,190 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { importDumpRoute } from './dump'
-import { createResponse } from '../utils'
-import { executeOperation } from '../export'
-import type { DataSource } from '../types'
-import type { StarbaseDBConfiguration } from '../handler'
+import { describe, it, expect, vi, beforeEach } from "vitest"
+import { importDatabaseDumpRoute } from "./dump"
+import { executeOperation } from "../export"
+import { createResponse } from "../utils"
+import type { DataSource } from "../types"
+import type { StarbaseDBConfiguration } from "../handler"
 
-vi.mock('../utils', () => ({
-    createResponse: vi.fn(
-        (data, message, status) =>
-            new Response(JSON.stringify({ result: data, error: message }), {
-                status,
-                headers: { 'Content-Type': 'application/json' },
-            })
-    ),
+vi.mock("../export", () => ({
+  executeOperation: vi.fn(),
 }))
 
-vi.mock('../export', () => ({
-    executeOperation: vi.fn(),
+vi.mock("../utils", () => ({
+  createResponse: vi.fn(
+    (data, message, status) =>
+      new Response(JSON.stringify({ result: data, error: message }), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      })
+  ),
 }))
 
 let mockDataSource: DataSource
 let mockConfig: StarbaseDBConfiguration
 
 beforeEach(() => {
-    vi.clearAllMocks()
+  vi.clearAllMocks()
 
-    mockDataSource = {
-        source: 'internal',
-        rpc: { executeQuery: vi.fn() },
-    } as any
+  mockDataSource = {
+    source: "external",
+    external: { dialect: "sqlite" },
+    rpc: { executeQuery: vi.fn() },
+  } as any
 
-    mockConfig = {
-        outerbaseApiKey: 'mock-api-key',
-        role: 'admin',
-        features: { allowlist: true, rls: true, rest: true },
-    }
+  mockConfig = {
+    outerbaseApiKey: "mock-api-key",
+    role: "admin",
+    features: { allowlist: true, rls: true, rest: true },
+  }
 })
 
-// Utility function to create a FormData request.
-async function createFormDataRequest(sqlFile: File) {
+describe("Database Dump Import Module", () => {
+  it("should return 405 when request method is not POST", async () => {
+    const request = new Request("http://localhost/import/dump", {
+      method: "GET",
+    })
+
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
+
+    expect(response.status).toBe(405)
+    expect(createResponse).toHaveBeenCalledWith(
+      undefined,
+      "Method not allowed",
+      405
+    )
+  })
+
+  it("should return 400 when Content-Type is not multipart/form-data", async () => {
+    const request = new Request("http://localhost/import/dump", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    })
+
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
+
+    expect(response.status).toBe(400)
+    expect(createResponse).toHaveBeenCalledWith(
+      undefined,
+      "Content-Type must be multipart/form-data",
+      400
+    )
+  })
+
+  it("should return 400 when no sqlFile is provided in FormData", async () => {
     const formData = new FormData()
-    formData.append('sqlFile', sqlFile)
-
-    return new Request('http://localhost', {
-        method: 'POST',
-        body: formData,
-    })
-}
-
-describe('Import Dump Module', () => {
-    it('should reject non-POST requests', async () => {
-        const request = new Request('http://localhost', { method: 'GET' })
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
-
-        expect(response.status).toBe(405)
-        const jsonResponse = (await response.json()) as { error: string }
-        expect(jsonResponse.error).toBe('Method not allowed')
+    const request = new Request("http://localhost/import/dump", {
+      method: "POST",
+      body: formData,
     })
 
-    it('should reject requests with incorrect Content-Type', async () => {
-        const request = new Request('http://localhost', {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-        })
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
 
-        expect(response.status).toBe(400)
-        const jsonResponse = (await response.json()) as { error: string }
-        expect(jsonResponse.error).toBe(
-            'Content-Type must be multipart/form-data'
-        )
+    expect(response.status).toBe(400)
+    expect(createResponse).toHaveBeenCalledWith(
+      undefined,
+      "No SQL file uploaded",
+      400
+    )
+  })
+
+  it("should return 400 when uploaded file does not end with .sql", async () => {
+    const formData = new FormData()
+    const badFile = new File(["SELECT 1;"], "backup.txt", {
+      type: "text/plain",
+    })
+    formData.append("sqlFile", badFile)
+
+    const request = new Request("http://localhost/import/dump", {
+      method: "POST",
+      body: formData,
     })
 
-    it('should return 400 if no file is uploaded', async () => {
-        const formData = new FormData()
-        const request = new Request('http://localhost', {
-            method: 'POST',
-            headers: { 'Content-Type': 'form-data' },
-            body: formData,
-        })
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
 
-        expect(response.status).toBe(400)
-        const jsonResponse = (await response.json()) as { error: string }
-        expect(jsonResponse.error).toBe(
-            'Content-Type must be multipart/form-data'
-        )
+    expect(response.status).toBe(400)
+    expect(createResponse).toHaveBeenCalledWith(
+      undefined,
+      "Uploaded file must be a .sql file",
+      400
+    )
+  })
+
+  it("should import valid .sql dump with SQLite format 3 header and return 200", async () => {
+    vi.mocked(executeOperation).mockResolvedValue([])
+
+    const sqlDump = [
+      "SQLite format 3\0",
+      "-- Table: users",
+      "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);",
+      "INSERT INTO users VALUES (1, 'Alice');",
+    ].join("\n")
+
+    const formData = new FormData()
+    const sqlFile = new File([sqlDump], "database_dump.sql", {
+      type: "application/x-sqlite3",
+    })
+    formData.append("sqlFile", sqlFile)
+
+    const request = new Request("http://localhost/import/dump", {
+      method: "POST",
+      body: formData,
     })
 
-    it('should return 400 if uploaded file is not a .sql file', async () => {
-        const txtFile = new File(['SELECT * FROM users;'], 'data.txt', {
-            type: 'text/plain',
-        })
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
 
-        const request = await createFormDataRequest(txtFile)
+    expect(response.status).toBe(200)
+    expect(executeOperation).toHaveBeenCalledTimes(2)
+  })
 
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
+  it("should return 207 Multi-Status when some SQL statements fail", async () => {
+    vi.mocked(executeOperation)
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("UNIQUE constraint failed"))
 
-        expect(response.status).toBe(400)
-        const jsonResponse = (await response.json()) as { error: string }
-        expect(jsonResponse.error).toBe('Uploaded file must be a .sql file')
+    const sqlDump = [
+      "CREATE TABLE users (id INTEGER PRIMARY KEY);",
+      "INSERT INTO users VALUES (1);",
+    ].join("\n")
+
+    const formData = new FormData()
+    const sqlFile = new File([sqlDump], "partial_dump.sql", {
+      type: "application/sql",
+    })
+    formData.append("sqlFile", sqlFile)
+
+    const request = new Request("http://localhost/import/dump", {
+      method: "POST",
+      body: formData,
     })
 
-    it('should successfully process a valid SQL dump', async () => {
-        vi.mocked(executeOperation).mockResolvedValueOnce({} as any)
+    const response = await importDatabaseDumpRoute(
+      request,
+      mockDataSource,
+      mockConfig
+    )
 
-        const sqlFile = new File(
-            ['CREATE TABLE users (id INT, name TEXT);'],
-            'dump.sql',
-            {
-                type: 'application/sql',
-            }
-        )
-
-        const request = await createFormDataRequest(sqlFile)
-
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
-
-        expect(response.status).toBe(200)
-        const jsonResponse = (await response.json()) as {
-            result: { message: string }
-        }
-        expect(jsonResponse.result.message).toContain(
-            'SQL dump import completed'
-        )
-    })
-
-    it('should reject requests without an SQL file', async () => {
-        const formData = new FormData()
-        const request = new Request('http://localhost', {
-            method: 'POST',
-            body: formData,
-        })
-
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
-
-        expect(response.status).toBe(400)
-        const jsonResponse = (await response.json()) as { error: string }
-        expect(jsonResponse.error).toBe('No SQL file uploaded')
-    })
-
-    it('should remove SQLite format header if present', async () => {
-        const sqlFile = new File(
-            ['CREATE TABLE users (id INT, name TEXT);'],
-            'dump.sql',
-            { type: 'application/sql' }
-        )
-
-        const request = await createFormDataRequest(sqlFile)
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
-
-        expect(response.status).toBe(200)
-        const jsonResponse = (await response.json()) as {
-            result: { details: { statement: string }[] }
-        }
-
-        expect(jsonResponse.result.details.length).toBe(1)
-        expect(jsonResponse.result.details[0].statement).toBe(
-            'CREATE TABLE users (id INT, name TEXT);'
-        )
-    })
-
-    it('should return 207 if an unexpected error occurs', async () => {
-        const consoleErrorSpy = vi
-            .spyOn(console, 'error')
-            .mockImplementation(() => {})
-
-        vi.mocked(executeOperation).mockImplementation(() => {
-            throw new Error('Unexpected server crash')
-        })
-
-        const sqlFile = new File(['SELECT * FROM users;'], 'dump.sql', {
-            type: 'application/sql',
-        })
-
-        const request = await createFormDataRequest(sqlFile)
-        const response = await importDumpRoute(
-            request,
-            mockDataSource,
-            mockConfig
-        )
-
-        expect(response.status).toBe(207)
-    })
+    expect(response.status).toBe(207)
+    expect(executeOperation).toHaveBeenCalledTimes(2)
+  })
 })
