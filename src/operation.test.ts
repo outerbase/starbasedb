@@ -323,13 +323,13 @@ describe('executeTransaction', () => {
 })
 
 describe('executeExternalQuery', () => {
-    it('should throw an error if dataSource.external is missing', async () => {
+    it('should throw if both the connection and API key are missing', async () => {
         await expect(
             executeExternalQuery({
                 sql: 'SELECT * FROM users',
                 params: [],
                 dataSource: { source: 'internal' } as any,
-                config: mockConfig,
+                config: { role: 'admin' },
             })
         ).rejects.toThrow('External connection not found.')
     })

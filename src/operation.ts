@@ -141,16 +141,17 @@ export async function executeExternalQuery(opts: {
     params: any
     dataSource: DataSource
     config: StarbaseDBConfiguration
+    throwOnError?: boolean
 }): Promise<any> {
     let { sql, params, dataSource, config } = opts
 
-    if (!dataSource.external) {
+    if (!dataSource.external && !config?.outerbaseApiKey) {
         throw new Error('External connection not found.')
     }
 
     // If not an Outerbase API request, forward to external database.
     if (!config?.outerbaseApiKey) {
-        return executeSDKQuery({ sql, params, dataSource, config })
+        return executeSDKQuery(opts)
     }
 
     // Convert params from array to object if needed
@@ -181,6 +182,13 @@ export async function executeExternalQuery(opts: {
     })
 
     const results: any = await response.json()
+
+    if (
+        opts.throwOnError &&
+        (!response.ok || !Array.isArray(results?.response?.results?.items))
+    ) {
+        throw new Error('Outerbase query failed.')
+    }
 
     if (!results?.response?.results?.items) {
         console.error('API response is malformed:', results)
@@ -436,6 +444,7 @@ export async function executeSDKQuery(opts: {
     params?: unknown[] | undefined
     dataSource: DataSource
     config: StarbaseDBConfiguration
+    throwOnError?: boolean
 }) {
     const external = opts.dataSource.external
 
@@ -445,6 +454,10 @@ export async function executeSDKQuery(opts: {
     }
 
     let connection: SqlConnection
+
+    if ('connectionString' in external) {
+        throw new Error('Use the Hyperdrive source for a connection string.')
+    }
 
     if (external.dialect === 'postgresql') {
         const { database } = await createSDKPostgresConnection(external)
@@ -467,6 +480,11 @@ export async function executeSDKQuery(opts: {
 
     await connection.connect()
 
-    const { data } = await connection.raw(opts.sql, opts.params)
-    return data
+    try {
+        const { data, error } = await connection.raw(opts.sql, opts.params)
+        if (opts.throwOnError && error) throw new Error(error.message)
+        return data
+    } finally {
+        await connection.disconnect()
+    }
 }

@@ -39,6 +39,41 @@
 <br />
 <p>Throughout building this offering we are documenting as much of the journey as possible. Join us in our adventure and join the conversation on talking through our design decisions as we continue to move fast. Find more details on how we implement core features <a href="https://starbasedb.com/blog/">on our blog</a>.</p>
 
+## Pull an append-only replica
+
+Configure an external connection or an Outerbase API key as usual. Create a
+matching table in the internal SQLite database for each table you want to
+replicate. For example, for an external `events` table with two columns, run
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+```
+
+Add the table to the existing `[vars]` section of `wrangler.toml`. The optional
+cron trigger below polls every five minutes, even when the Worker is idle.
+
+```toml
+[vars]
+REPLICATION_TABLES = [{ name = "events", cursor = "id" }]
+
+[triggers]
+crons = ["*/5 * * * *"]
+```
+
+Send an admin-authenticated `POST /replication/pull` to pull immediately. Each
+manual or scheduled pull copies up to 100 rows per configured table in ascending
+cursor order. Repeat to catch up, then query the internal table normally.
+Applications that register plugins directly can import `ReplicationPlugin` from
+`@outerbase/starbasedb/plugins` and pass `{ tables: [{ name: 'events', cursor: 'id' }] }`
+to its constructor.
+
+Use a non-null, unique cursor that increases as rows become visible and sorts
+the same way in both databases. Make it a primary key or unique column in SQLite.
+Keep the replica read-only for application clients. Pulls resume above the
+largest stored cursor, including after a failed write. Updates, deletions and
+late arrivals below that cursor are not copied. Schema changes must be applied
+to SQLite separately.
+
 <br />
 <h2>Roadmap</h2>
 <ul>
