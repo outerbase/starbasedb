@@ -10,6 +10,10 @@ import { SqlMacrosPlugin } from '../plugins/sql-macros'
 import { ChangeDataCapturePlugin } from '../plugins/cdc'
 import { QueryLogPlugin } from '../plugins/query-log'
 import { StatsPlugin } from '../plugins/stats'
+import {
+    ReplicationPlugin,
+    type ReplicationTable,
+} from '../plugins/replication'
 import { CronPlugin } from '../plugins/cron'
 import { InterfacePlugin } from '../plugins/interface'
 
@@ -34,6 +38,7 @@ export interface Env {
 
     // External database source details
     OUTERBASE_API_KEY?: string
+    REPLICATION_TABLES?: ReplicationTable[]
     EXTERNAL_DB_TYPE?: string
     EXTERNAL_DB_HOST?: string
     EXTERNAL_DB_PORT?: number
@@ -59,7 +64,104 @@ export interface Env {
     // ## DO NOT REMOVE: TEMPLATE INTERFACE ##
 }
 
+async function getDatabase(env: Env, ctx: ExecutionContext) {
+    /**
+     * Retrieve the Durable Object identifier from the environment bindings and instantiate a
+     * Durable Object stub to interact with the Durable Object.
+     */
+    const region = env.REGION ?? RegionLocationHint.AUTO
+    const id: DurableObjectId =
+        env.DATABASE_DURABLE_OBJECT.idFromName(DURABLE_OBJECT_ID)
+    const stub =
+        region !== RegionLocationHint.AUTO
+            ? env.DATABASE_DURABLE_OBJECT.get(id, {
+                  locationHint: region as DurableObjectLocationHint,
+              })
+            : env.DATABASE_DURABLE_OBJECT.get(id)
+
+    // Create a new RPC Session on the Durable Object.
+    const rpc = await stub.init()
+
+    const dataSource: DataSource = {
+        rpc,
+        source: 'internal',
+        executionContext: ctx,
+    }
+    if (env.EXTERNAL_DB_TYPE === 'postgresql') {
+        dataSource.external = {
+            dialect: 'postgresql',
+            host: env.EXTERNAL_DB_HOST!,
+            port: env.EXTERNAL_DB_PORT!,
+            user: env.EXTERNAL_DB_USER!,
+            password: env.EXTERNAL_DB_PASS!,
+            database: env.EXTERNAL_DB_DATABASE!,
+            defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
+        }
+    } else if (env.EXTERNAL_DB_TYPE === 'mysql') {
+        dataSource.external = {
+            dialect: 'mysql',
+            host: env.EXTERNAL_DB_HOST!,
+            port: env.EXTERNAL_DB_PORT!,
+            user: env.EXTERNAL_DB_USER!,
+            password: env.EXTERNAL_DB_PASS!,
+            database: env.EXTERNAL_DB_DATABASE!,
+            defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
+        }
+    }
+
+    if (env.EXTERNAL_DB_TYPE === 'sqlite') {
+        if (env.EXTERNAL_DB_CLOUDFLARE_API_KEY) {
+            dataSource.external = {
+                dialect: 'sqlite',
+                provider: 'cloudflare-d1',
+                apiKey: env.EXTERNAL_DB_CLOUDFLARE_API_KEY,
+                accountId: env.EXTERNAL_DB_CLOUDFLARE_ACCOUNT_ID!,
+                databaseId: env.EXTERNAL_DB_CLOUDFLARE_DATABASE_ID!,
+            }
+        }
+
+        if (env.EXTERNAL_DB_STARBASEDB_URI) {
+            dataSource.external = {
+                dialect: 'sqlite',
+                provider: 'starbase',
+                apiKey: env.EXTERNAL_DB_STARBASEDB_URI,
+                token: env.EXTERNAL_DB_STARBASEDB_TOKEN!,
+                defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
+            }
+        }
+
+        if (env.EXTERNAL_DB_TURSO_URI) {
+            dataSource.external = {
+                dialect: 'sqlite',
+                provider: 'turso',
+                uri: env.EXTERNAL_DB_TURSO_URI,
+                token: env.EXTERNAL_DB_TURSO_TOKEN!,
+                defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
+            }
+        }
+    }
+
+    if (env.HYPERDRIVE?.connectionString) {
+        dataSource.external = {
+            dialect: 'postgresql',
+            connectionString: env.HYPERDRIVE.connectionString,
+        }
+    }
+
+    return { stub, database: dataSource }
+}
+
 export default {
+    async scheduled(_event, env, ctx) {
+        if (!env.REPLICATION_TABLES?.length) return
+        const { database } = await getDatabase(env, ctx)
+        const plugin = new ReplicationPlugin({ tables: env.REPLICATION_TABLES })
+        await plugin.pull(database, {
+            role: 'admin',
+            outerbaseApiKey: env.OUTERBASE_API_KEY,
+        })
+    },
+
     /**
      * This is the standard fetch handler for a Cloudflare Worker
      *
@@ -85,30 +187,14 @@ export default {
                 }
             }
 
-            /**
-             * Retrieve the Durable Object identifier from the environment bindings and instantiate a
-             * Durable Object stub to interact with the Durable Object.
-             */
-            const region = env.REGION ?? RegionLocationHint.AUTO
-            const id: DurableObjectId =
-                env.DATABASE_DURABLE_OBJECT.idFromName(DURABLE_OBJECT_ID)
-            const stub =
-                region !== RegionLocationHint.AUTO
-                    ? env.DATABASE_DURABLE_OBJECT.get(id, {
-                          locationHint: region as DurableObjectLocationHint,
-                      })
-                    : env.DATABASE_DURABLE_OBJECT.get(id)
-
-            // Create a new RPC Session on the Durable Object.
-            const rpc = await stub.init()
-
+            const { stub, database } = await getDatabase(env, ctx)
             // Get the source type from headers/query params.
             const source =
                 request.headers.get('X-Starbase-Source') ||
                 url.searchParams.get('source') // TODO: Should this come from here, or per-websocket message?
 
             const dataSource: DataSource = {
-                rpc,
+                ...database,
                 source: source
                     ? source.toLowerCase().trim() === 'external'
                         ? 'external'
@@ -120,68 +206,6 @@ export default {
                 context: {
                     ...context,
                 },
-                executionContext: ctx,
-            }
-
-            if (env.EXTERNAL_DB_TYPE === 'postgresql') {
-                dataSource.external = {
-                    dialect: 'postgresql',
-                    host: env.EXTERNAL_DB_HOST!,
-                    port: env.EXTERNAL_DB_PORT!,
-                    user: env.EXTERNAL_DB_USER!,
-                    password: env.EXTERNAL_DB_PASS!,
-                    database: env.EXTERNAL_DB_DATABASE!,
-                    defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
-                }
-            } else if (env.EXTERNAL_DB_TYPE === 'mysql') {
-                dataSource.external = {
-                    dialect: 'mysql',
-                    host: env.EXTERNAL_DB_HOST!,
-                    port: env.EXTERNAL_DB_PORT!,
-                    user: env.EXTERNAL_DB_USER!,
-                    password: env.EXTERNAL_DB_PASS!,
-                    database: env.EXTERNAL_DB_DATABASE!,
-                    defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
-                }
-            }
-
-            if (env.EXTERNAL_DB_TYPE === 'sqlite') {
-                if (env.EXTERNAL_DB_CLOUDFLARE_API_KEY) {
-                    dataSource.external = {
-                        dialect: 'sqlite',
-                        provider: 'cloudflare-d1',
-                        apiKey: env.EXTERNAL_DB_CLOUDFLARE_API_KEY,
-                        accountId: env.EXTERNAL_DB_CLOUDFLARE_ACCOUNT_ID!,
-                        databaseId: env.EXTERNAL_DB_CLOUDFLARE_DATABASE_ID!,
-                    }
-                }
-
-                if (env.EXTERNAL_DB_STARBASEDB_URI) {
-                    dataSource.external = {
-                        dialect: 'sqlite',
-                        provider: 'starbase',
-                        apiKey: env.EXTERNAL_DB_STARBASEDB_URI,
-                        token: env.EXTERNAL_DB_STARBASEDB_TOKEN!,
-                        defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
-                    }
-                }
-
-                if (env.EXTERNAL_DB_TURSO_URI) {
-                    dataSource.external = {
-                        dialect: 'sqlite',
-                        provider: 'turso',
-                        uri: env.EXTERNAL_DB_TURSO_URI,
-                        token: env.EXTERNAL_DB_TURSO_TOKEN!,
-                        defaultSchema: env.EXTERNAL_DB_DEFAULT_SCHEMA,
-                    }
-                }
-            }
-
-            if (env.HYPERDRIVE?.connectionString) {
-                dataSource.external = {
-                    dialect: 'postgresql',
-                    connectionString: env.HYPERDRIVE.connectionString,
-                }
             }
 
             const config: StarbaseDBConfiguration = {
@@ -224,6 +248,13 @@ export default {
                 new QueryLogPlugin({ ctx }),
                 cdcPlugin,
                 cronPlugin,
+                ...(env.REPLICATION_TABLES?.length
+                    ? [
+                          new ReplicationPlugin({
+                              tables: env.REPLICATION_TABLES,
+                          }),
+                      ]
+                    : []),
                 new StatsPlugin(),
                 interfacePlugin,
             ] satisfies StarbasePlugin[]
