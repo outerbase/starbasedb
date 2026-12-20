@@ -1,14 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { exportTableToCsvRoute } from './csv'
-import { getTableData, createExportResponse } from './index'
+import { getTableData } from './index'
 import { createResponse } from '../utils'
 import type { DataSource } from '../types'
 import type { StarbaseDBConfiguration } from '../handler'
 
-vi.mock('./index', () => ({
+vi.mock('./index', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./index')>()),
     getTableData: vi.fn(),
-    createExportResponse: vi.fn(),
 }))
+vi.mock('../operation', () => ({}))
+
+async function* batches(rows: Record<string, SqlStorageValue>[]) {
+    for (const row of rows) yield [row]
+}
 
 vi.mock('../utils', () => ({
     createResponse: vi.fn(
@@ -43,15 +48,11 @@ beforeEach(() => {
 
 describe('CSV Export Module', () => {
     it('should return a CSV file when table data exists', async () => {
-        vi.mocked(getTableData).mockResolvedValue([
-            { id: 1, name: 'Alice', age: 30 },
-            { id: 2, name: 'Bob', age: 25 },
-        ])
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-csv-content', {
-                headers: { 'Content-Type': 'text/csv' },
-            })
+        vi.mocked(getTableData).mockResolvedValue(
+            batches([
+                { id: 1, name: 'Alice', age: 30 },
+                { id: 2, name: 'Bob', age: 25 },
+            ])
         )
 
         const response = await exportTableToCsvRoute(
@@ -65,10 +66,11 @@ describe('CSV Export Module', () => {
             mockDataSource,
             mockConfig
         )
-        expect(createExportResponse).toHaveBeenCalledWith(
-            'id,name,age\n1,Alice,30\n2,Bob,25\n',
-            'users_export.csv',
-            'text/csv'
+        expect(await response.text()).toBe(
+            'id,name,age\n1,Alice,30\n2,Bob,25\n'
+        )
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="users_export.csv"'
         )
         expect(response.headers.get('Content-Type')).toBe('text/csv')
     })
@@ -96,13 +98,7 @@ describe('CSV Export Module', () => {
     })
 
     it('should handle empty table (return only headers)', async () => {
-        vi.mocked(getTableData).mockResolvedValue([])
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-csv-content', {
-                headers: { 'Content-Type': 'text/csv' },
-            })
-        )
+        vi.mocked(getTableData).mockResolvedValue(batches([]))
 
         const response = await exportTableToCsvRoute(
             'empty_table',
@@ -115,23 +111,18 @@ describe('CSV Export Module', () => {
             mockDataSource,
             mockConfig
         )
-        expect(createExportResponse).toHaveBeenCalledWith(
-            '',
-            'empty_table_export.csv',
-            'text/csv'
+        expect(await response.text()).toBe('')
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="empty_table_export.csv"'
         )
         expect(response.headers.get('Content-Type')).toBe('text/csv')
     })
 
     it('should escape commas and quotes in CSV values', async () => {
-        vi.mocked(getTableData).mockResolvedValue([
-            { id: 1, name: 'Sahithi, is', bio: 'my forever "penguin"' },
-        ])
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-csv-content', {
-                headers: { 'Content-Type': 'text/csv' },
-            })
+        vi.mocked(getTableData).mockResolvedValue(
+            batches([
+                { id: 1, name: 'Sahithi, is', bio: 'my forever "penguin"' },
+            ])
         )
 
         const response = await exportTableToCsvRoute(
@@ -140,10 +131,11 @@ describe('CSV Export Module', () => {
             mockConfig
         )
 
-        expect(createExportResponse).toHaveBeenCalledWith(
-            'id,name,bio\n1,"Sahithi, is","my forever ""penguin"""\n',
-            'special_chars_export.csv',
-            'text/csv'
+        expect(await response.text()).toBe(
+            'id,name,bio\n1,"Sahithi, is","my forever ""penguin"""\n'
+        )
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="special_chars_export.csv"'
         )
         expect(response.headers.get('Content-Type')).toBe('text/csv')
     })

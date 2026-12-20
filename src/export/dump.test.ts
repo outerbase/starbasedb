@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { dumpDatabaseRoute } from './dump'
-import { executeOperation } from '.'
+import { executeTransaction, queryBatches } from '../operation'
 import { createResponse } from '../utils'
 import type { DataSource } from '../types'
 import type { StarbaseDBConfiguration } from '../handler'
 
-vi.mock('.', () => ({
-    executeOperation: vi.fn(),
+vi.mock('../operation', () => ({
+    executeTransaction: vi.fn(),
+    queryBatches: vi.fn(),
 }))
 
 vi.mock('../utils', () => ({
@@ -40,22 +41,25 @@ beforeEach(() => {
 
 describe('Database Dump Module', () => {
     it('should return a database dump when tables exist', async () => {
-        vi.mocked(executeOperation)
+        vi.mocked(executeTransaction)
             .mockResolvedValueOnce([{ name: 'users' }, { name: 'orders' }])
             .mockResolvedValueOnce([
                 { sql: 'CREATE TABLE users (id INTEGER, name TEXT);' },
             ])
             .mockResolvedValueOnce([
-                { id: 1, name: 'Alice' },
-                { id: 2, name: 'Bob' },
-            ])
-            .mockResolvedValueOnce([
                 { sql: 'CREATE TABLE orders (id INTEGER, total REAL);' },
             ])
-            .mockResolvedValueOnce([
-                { id: 1, total: 99.99 },
-                { id: 2, total: 49.5 },
-            ])
+        vi.mocked(queryBatches)
+            .mockImplementationOnce(async function* () {
+                yield [{ id: 1, name: 'Alice' }]
+                yield [{ id: 2, name: 'Bob' }]
+            })
+            .mockImplementationOnce(async function* () {
+                yield [
+                    { id: 1, total: 99.99 },
+                    { id: 2, total: 49.5 },
+                ]
+            })
 
         const response = await dumpDatabaseRoute(mockDataSource, mockConfig)
 
@@ -67,6 +71,7 @@ describe('Database Dump Module', () => {
             'attachment; filename="database_dump.sql"'
         )
 
+        expect(queryBatches).not.toHaveBeenCalled()
         const dumpText = await response.text()
         expect(dumpText).toContain(
             'CREATE TABLE users (id INTEGER, name TEXT);'
@@ -81,7 +86,7 @@ describe('Database Dump Module', () => {
     })
 
     it('should handle empty databases (no tables)', async () => {
-        vi.mocked(executeOperation).mockResolvedValueOnce([])
+        vi.mocked(executeTransaction).mockResolvedValueOnce([])
 
         const response = await dumpDatabaseRoute(mockDataSource, mockConfig)
 
@@ -94,12 +99,12 @@ describe('Database Dump Module', () => {
     })
 
     it('should handle databases with tables but no data', async () => {
-        vi.mocked(executeOperation)
+        vi.mocked(executeTransaction)
             .mockResolvedValueOnce([{ name: 'users' }])
             .mockResolvedValueOnce([
                 { sql: 'CREATE TABLE users (id INTEGER, name TEXT);' },
             ])
-            .mockResolvedValueOnce([])
+        vi.mocked(queryBatches).mockImplementationOnce(async function* () {})
 
         const response = await dumpDatabaseRoute(mockDataSource, mockConfig)
 
@@ -112,12 +117,17 @@ describe('Database Dump Module', () => {
     })
 
     it('should escape single quotes properly in string values', async () => {
-        vi.mocked(executeOperation)
+        vi.mocked(executeTransaction)
             .mockResolvedValueOnce([{ name: 'users' }])
             .mockResolvedValueOnce([
                 { sql: 'CREATE TABLE users (id INTEGER, bio TEXT);' },
             ])
-            .mockResolvedValueOnce([{ id: 1, bio: "Alice's adventure" }])
+        vi.mocked(queryBatches).mockImplementationOnce(async function* () {
+            yield [
+                { id: 1, bio: "Alice's adventure" },
+                { id: 2, bio: null },
+            ]
+        })
 
         const response = await dumpDatabaseRoute(mockDataSource, mockConfig)
 
@@ -126,13 +136,14 @@ describe('Database Dump Module', () => {
         expect(dumpText).toContain(
             "INSERT INTO users VALUES (1, 'Alice''s adventure');"
         )
+        expect(dumpText).toContain('INSERT INTO users VALUES (2, NULL);')
     })
 
     it('should return a 500 response when an error occurs', async () => {
         const consoleErrorMock = vi
             .spyOn(console, 'error')
             .mockImplementation(() => {})
-        vi.mocked(executeOperation).mockRejectedValue(
+        vi.mocked(executeTransaction).mockRejectedValue(
             new Error('Database Error')
         )
 

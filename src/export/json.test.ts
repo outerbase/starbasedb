@@ -1,14 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { exportTableToJsonRoute } from './json'
-import { getTableData, createExportResponse } from './index'
+import { getTableData } from './index'
 import { createResponse } from '../utils'
 import type { DataSource } from '../types'
 import type { StarbaseDBConfiguration } from '../handler'
 
-vi.mock('./index', () => ({
+vi.mock('./index', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('./index')>()),
     getTableData: vi.fn(),
-    createExportResponse: vi.fn(),
 }))
+vi.mock('../operation', () => ({}))
+
+async function* batches(rows: Record<string, SqlStorageValue>[]) {
+    for (const row of rows) yield [row]
+}
 
 vi.mock('../utils', () => ({
     createResponse: vi.fn(
@@ -59,13 +64,7 @@ describe('JSON Export Module', () => {
             { id: 1, name: 'Alice' },
             { id: 2, name: 'Bob' },
         ]
-        vi.mocked(getTableData).mockResolvedValue(mockData)
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        vi.mocked(getTableData).mockResolvedValue(batches(mockData))
 
         const response = await exportTableToJsonRoute(
             'users',
@@ -78,22 +77,15 @@ describe('JSON Export Module', () => {
             mockDataSource,
             mockConfig
         )
-        expect(createExportResponse).toHaveBeenCalledWith(
-            JSON.stringify(mockData, null, 4),
-            'users_export.json',
-            'application/json'
+        expect(await response.text()).toBe(JSON.stringify(mockData, null, 4))
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="users_export.json"'
         )
         expect(response.headers.get('Content-Type')).toBe('application/json')
     })
 
     it('should return an empty JSON array when table has no data', async () => {
-        vi.mocked(getTableData).mockResolvedValue([])
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        vi.mocked(getTableData).mockResolvedValue(batches([]))
 
         const response = await exportTableToJsonRoute(
             'empty_table',
@@ -101,26 +93,19 @@ describe('JSON Export Module', () => {
             mockConfig
         )
 
-        expect(createExportResponse).toHaveBeenCalledWith(
-            '[]',
-            'empty_table_export.json',
-            'application/json'
+        expect(await response.text()).toBe('[]')
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="empty_table_export.json"'
         )
         expect(response.headers.get('Content-Type')).toBe('application/json')
     })
 
     it('should escape special characters in JSON properly', async () => {
-        const specialCharsData = [
+        const specialCharsData: Record<string, SqlStorageValue>[] = [
             { id: 1, name: 'Sahithi "The Best"' },
             { id: 2, description: 'New\nLine' },
         ]
-        vi.mocked(getTableData).mockResolvedValue(specialCharsData)
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        vi.mocked(getTableData).mockResolvedValue(batches(specialCharsData))
 
         const response = await exportTableToJsonRoute(
             'special_chars',
@@ -128,10 +113,11 @@ describe('JSON Export Module', () => {
             mockConfig
         )
 
-        expect(createExportResponse).toHaveBeenCalledWith(
-            JSON.stringify(specialCharsData, null, 4),
-            'special_chars_export.json',
-            'application/json'
+        expect(await response.text()).toBe(
+            JSON.stringify(specialCharsData, null, 4)
+        )
+        expect(response.headers.get('Content-Disposition')).toBe(
+            'attachment; filename="special_chars_export.json"'
         )
         expect(response.headers.get('Content-Type')).toBe('application/json')
     })

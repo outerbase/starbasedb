@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { executeOperation, getTableData, createExportResponse } from './index'
-import { executeTransaction } from '../operation'
+import { executeTransaction, queryBatches } from '../operation'
 import type { DataSource } from '../types'
 import type { StarbaseDBConfiguration } from '../handler'
 
 vi.mock('../operation', () => ({
     executeTransaction: vi.fn(),
+    queryBatches: vi.fn(),
 }))
 
 let mockDataSource: DataSource
@@ -64,12 +65,13 @@ describe('Database Operations Module', () => {
 
     describe('getTableData', () => {
         it('should return table data if the table exists', async () => {
-            vi.mocked(executeTransaction)
-                .mockResolvedValueOnce([{ name: 'users' }])
-                .mockResolvedValueOnce([
-                    { id: 1, name: 'Alice' },
-                    { id: 2, name: 'Bob' },
-                ])
+            vi.mocked(executeTransaction).mockResolvedValueOnce([
+                { name: 'users' },
+            ])
+            const rows = (async function* () {
+                yield [{ id: 1, name: 'Alice' }]
+            })()
+            vi.mocked(queryBatches).mockReturnValueOnce(rows)
 
             const result = await getTableData(
                 'users',
@@ -77,10 +79,12 @@ describe('Database Operations Module', () => {
                 mockConfig
             )
 
-            expect(result).toEqual([
-                { id: 1, name: 'Alice' },
-                { id: 2, name: 'Bob' },
-            ])
+            expect(result).toBe(rows)
+            expect(queryBatches).toHaveBeenCalledWith(
+                'SELECT * FROM "users";',
+                mockDataSource,
+                mockConfig
+            )
         })
 
         it('should return null if table does not exist', async () => {
@@ -110,49 +114,43 @@ describe('Database Operations Module', () => {
     })
 
     describe('createExportResponse', () => {
-        it('should create a valid response for a CSV file', () => {
+        it('reads on demand and stops the producer when canceled', async () => {
+            const next = vi.fn()
+            const cleanup = vi.fn()
+            async function* chunks() {
+                try {
+                    yield 'first'
+                    next()
+                    yield 'second'
+                } finally {
+                    cleanup()
+                }
+            }
             const response = createExportResponse(
-                'id,name\n1,Alice\n2,Bob',
+                chunks(),
                 'users.csv',
                 'text/csv'
             )
-
-            expect(response.headers.get('Content-Type')).toBe('text/csv')
-            expect(response.headers.get('Content-Disposition')).toBe(
-                'attachment; filename="users.csv"'
+            const reader = response.body!.getReader()
+            expect(new TextDecoder().decode((await reader.read()).value)).toBe(
+                'first'
             )
+            await reader.cancel()
+            expect(next).not.toHaveBeenCalled()
+            expect(cleanup).toHaveBeenCalledOnce()
         })
 
-        it('should create a valid response for a JSON file', () => {
-            const jsonData = JSON.stringify([
-                { id: 1, name: 'Alice' },
-                { id: 2, name: 'Bob' },
-            ])
+        it('rejects the body instead of completing a truncated download', async () => {
+            async function* chunks() {
+                yield 'first'
+                throw new Error('read failed')
+            }
             const response = createExportResponse(
-                jsonData,
-                'users.json',
-                'application/json'
+                chunks(),
+                'users.csv',
+                'text/csv'
             )
-
-            expect(response.headers.get('Content-Type')).toBe(
-                'application/json'
-            )
-            expect(response.headers.get('Content-Disposition')).toBe(
-                'attachment; filename="users.json"'
-            )
-        })
-
-        it('should create a valid response for a text file', () => {
-            const response = createExportResponse(
-                'Simple Text',
-                'notes.txt',
-                'text/plain'
-            )
-
-            expect(response.headers.get('Content-Type')).toBe('text/plain')
-            expect(response.headers.get('Content-Disposition')).toBe(
-                'attachment; filename="notes.txt"'
-            )
+            await expect(response.text()).rejects.toThrow('read failed')
         })
     })
 })

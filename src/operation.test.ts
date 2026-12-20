@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
     executeQuery,
+    queryBatches,
     executeTransaction,
     executeExternalQuery,
     executeSDKQuery,
@@ -585,3 +586,31 @@ describe('executeExternalQuery', () => {
 //         ).rejects.toThrow('Query execution failed')
 //     })
 // })
+
+describe('queryBatches', () => {
+    it('applies query policies and releases the cursor on cancellation', async () => {
+        const dispose = vi.fn()
+        const read = Object.assign(
+            vi.fn().mockResolvedValue({ rows: [{ id: 1 }], done: false }),
+            { [Symbol.dispose]: dispose }
+        )
+        const openCursor = vi.fn().mockResolvedValue(read)
+        Object.assign(mockDataSource.rpc, { openCursor })
+        const sql = 'SELECT * FROM users'
+        const filtered = sql + ' WHERE active = 1'
+        vi.mocked(applyRLS).mockResolvedValueOnce(filtered)
+        const batches = queryBatches(sql, mockDataSource, mockConfig)
+        expect(openCursor).not.toHaveBeenCalled()
+        expect((await batches.next()).value).toEqual([{ id: 1 }])
+        expect(isQueryAllowed).toHaveBeenCalledWith(
+            expect.objectContaining({ sql })
+        )
+        expect(openCursor).toHaveBeenCalledWith(
+            expect.objectContaining({ sql: filtered })
+        )
+        await batches.return(undefined)
+        expect(read).toHaveBeenCalledOnce()
+        expect(dispose).toHaveBeenCalledOnce()
+        expect(beforeQueryCache).not.toHaveBeenCalled()
+    })
+})
