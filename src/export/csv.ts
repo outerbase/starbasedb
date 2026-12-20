@@ -1,7 +1,29 @@
 import { getTableData, createExportResponse } from './index'
 import { createResponse } from '../utils'
-import { DataSource } from '../types'
+import { DataSource, QueryResult } from '../types'
 import { StarbaseDBConfiguration } from '../handler'
+
+async function* csvChunks(data: AsyncIterable<QueryResult[]>) {
+    let first = true
+    for await (const rows of data) {
+        let chunk = ''
+        if (first) {
+            chunk = Object.keys(rows[0]).join(',') + '\n'
+            first = false
+        }
+        for (const row of rows) {
+            chunk +=
+                Object.values(row)
+                    .map((value) =>
+                        typeof value === 'string' && /[,"\n\r]/.test(value)
+                            ? '"' + value.replace(/"/g, '""') + '"'
+                            : value
+                    )
+                    .join(',') + '\n'
+        }
+        yield chunk
+    }
+}
 
 export async function exportTableToCsvRoute(
     tableName: string,
@@ -19,33 +41,8 @@ export async function exportTableToCsvRoute(
             )
         }
 
-        // Convert the result to CSV
-        let csvContent = ''
-        if (data.length > 0) {
-            // Add headers
-            csvContent += Object.keys(data[0]).join(',') + '\n'
-
-            // Add data rows
-            data.forEach((row: any) => {
-                csvContent +=
-                    Object.values(row)
-                        .map((value) => {
-                            if (
-                                typeof value === 'string' &&
-                                (value.includes(',') ||
-                                    value.includes('"') ||
-                                    value.includes('\n'))
-                            ) {
-                                return `"${value.replace(/"/g, '""')}"`
-                            }
-                            return value
-                        })
-                        .join(',') + '\n'
-            })
-        }
-
         return createExportResponse(
-            csvContent,
+            csvChunks(data),
             `${tableName}_export.csv`,
             'text/csv'
         )

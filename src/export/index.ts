@@ -1,5 +1,5 @@
 import { DataSource } from '../types'
-import { executeTransaction } from '../operation'
+import { executeTransaction, queryBatches } from '../operation'
 import { StarbaseDBConfiguration } from '../handler'
 
 export async function executeOperation(
@@ -19,52 +19,57 @@ export async function executeOperation(
         : results
 }
 
+export function tableBatches(
+    tableName: string,
+    dataSource: DataSource,
+    config: StarbaseDBConfiguration
+) {
+    const identifier = tableName.replace(/"/g, '""')
+    return queryBatches(`SELECT * FROM "${identifier}";`, dataSource, config)
+}
+
 export async function getTableData(
     tableName: string,
     dataSource: DataSource,
     config: StarbaseDBConfiguration
-): Promise<any[] | null> {
-    try {
-        // Verify if the table exists
-        const tableExistsResult = await executeOperation(
-            [
-                {
-                    sql: `SELECT name FROM sqlite_master WHERE type='table' AND name=?;`,
-                    params: [tableName],
-                },
-            ],
-            dataSource,
-            config
-        )
-
-        if (!tableExistsResult || tableExistsResult.length === 0) {
-            return null
-        }
-
-        // Get table data
-        const dataResult = await executeOperation(
-            [{ sql: `SELECT * FROM ${tableName};` }],
-            dataSource,
-            config
-        )
-        return dataResult
-    } catch (error: any) {
-        console.error('Table Data Fetch Error:', error)
-        throw error
-    }
+) {
+    const tables = await executeOperation(
+        [
+            {
+                sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?;",
+                params: [tableName],
+            },
+        ],
+        dataSource,
+        config
+    )
+    return tables.length ? tableBatches(tableName, dataSource, config) : null
 }
 
 export function createExportResponse(
-    data: any,
+    chunks: AsyncGenerator<string, void>,
     fileName: string,
     contentType: string
 ): Response {
-    const blob = new Blob([data], { type: contentType })
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>(
+        {
+            async pull(controller) {
+                const chunk = await chunks.next()
+                if (chunk.done) controller.close()
+                else controller.enqueue(encoder.encode(chunk.value))
+            },
+            async cancel() {
+                await chunks.return()
+            },
+        },
+        { highWaterMark: 0 }
+    )
 
     const headers = new Headers({
         'Content-Type': contentType,
         'Content-Disposition': `attachment; filename="${fileName}"`,
     })
 
-    return new Response(blob, { headers })
+    return new Response(body, { headers })
 }

@@ -15,6 +15,7 @@ import {
 import {
     CloudflareD1Source,
     DataSource,
+    QueryResult,
     RemoteSource,
     StarbaseDBSource,
     TursoDBSource,
@@ -190,19 +191,13 @@ export async function executeExternalQuery(opts: {
     return results.response.results?.items
 }
 
-export async function executeQuery(opts: {
+async function prepareQuery(opts: {
     sql: string
-    params: unknown[] | undefined
-    isRaw: boolean
+    params?: unknown[]
     dataSource: DataSource
     config: StarbaseDBConfiguration
-}): Promise<QueryResponse> {
-    let { sql, params, isRaw, dataSource, config } = opts
-
-    if (!dataSource) {
-        console.error('Data source not found.')
-        return []
-    }
+}) {
+    let { sql, params, dataSource, config } = opts
 
     // If the allowlist feature is enabled, we should verify the query is allowed before proceeding.
     await isQueryAllowed({
@@ -221,12 +216,61 @@ export async function executeQuery(opts: {
     })
 
     // Run the beforeQuery hook for any third party logic to be applied before execution.
-    const { sql: updatedSQL, params: updatedParams } = await beforeQuery({
+    const query = await beforeQuery({
         sql,
         params,
         dataSource,
         config,
     })
+
+    return { sql, query }
+}
+
+// Internal exports use the same policies and plugins as regular queries,
+// but never materialize or cache the entire result.
+export async function* queryBatches(
+    statement: string,
+    dataSource: DataSource,
+    config: StarbaseDBConfiguration
+): AsyncGenerator<QueryResult[]> {
+    const { query } = await prepareQuery({ sql: statement, dataSource, config })
+    const nextBatch = await dataSource.rpc.openCursor(query)
+    try {
+        while (true) {
+            const { rows, done } = await nextBatch()
+            if (rows.length) {
+                const result = await afterQuery({
+                    sql: query.sql,
+                    result: rows,
+                    isRaw: false,
+                    dataSource,
+                    config,
+                })
+                if (result.length) yield result
+            }
+            if (done) break
+        }
+    } finally {
+        nextBatch[Symbol.dispose]?.()
+    }
+}
+
+export async function executeQuery(opts: {
+    sql: string
+    params: unknown[] | undefined
+    isRaw: boolean
+    dataSource: DataSource
+    config: StarbaseDBConfiguration
+}): Promise<QueryResponse> {
+    const { isRaw, dataSource, config } = opts
+
+    if (!dataSource) {
+        console.error('Data source not found.')
+        return []
+    }
+
+    const { sql, query } = await prepareQuery(opts)
+    const { sql: updatedSQL, params: updatedParams } = query
 
     // If the query was modified by RLS then we determine it isn't currently a valid candidate
     // for caching. In the future we will support queries impacted by RLS and caching their

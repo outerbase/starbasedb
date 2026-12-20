@@ -107,6 +107,39 @@ describe('StarbaseDBDurableObject Tests', () => {
         ])
     })
 
+    it('reads a large export incrementally from one SQL cursor', async () => {
+        const rows = Array.from({ length: 1200 }, (_, id) => ({ id }))
+        const iterator = rows.values()
+        const next = vi.fn(() => iterator.next())
+        mockStorage.sql.exec.mockReturnValueOnce({ next })
+
+        const read = await instance
+            .init()
+            .openCursor({ sql: 'SELECT * FROM users' })
+        expect(next).not.toHaveBeenCalled()
+        const first = read()
+        expect(first.done).toBe(false)
+        expect(next).toHaveBeenCalledTimes(first.rows.length)
+        const all = [...first.rows]
+        let batch = first
+        while (!batch.done) {
+            batch = read()
+            all.push(...batch.rows)
+        }
+        expect(all).toEqual(rows)
+        expect(mockStorage.sql.exec).toHaveBeenCalledOnce()
+    })
+
+    it('stops a batch after a wide row without dropping the next row', async () => {
+        const rows = [{ value: 'a'.repeat(256 * 1024) }, { value: 'b' }]
+        mockStorage.sql.exec.mockReturnValueOnce(rows.values())
+        const read = await instance
+            .init()
+            .openCursor({ sql: 'SELECT * FROM users' })
+        expect(read()).toEqual({ rows: [rows[0]], done: false })
+        expect(read()).toEqual({ rows: [rows[1]], done: true })
+    })
+
     it('should execute a transaction and return results', async () => {
         const queries = [
             { sql: 'SELECT * FROM orders' },

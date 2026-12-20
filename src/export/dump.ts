@@ -1,7 +1,43 @@
-import { executeOperation } from '.'
+import { executeOperation, tableBatches, createExportResponse } from '.'
 import { StarbaseDBConfiguration } from '../handler'
 import { DataSource } from '../types'
 import { createResponse } from '../utils'
+
+async function* dumpChunks(
+    tables: { name: string }[],
+    dataSource: DataSource,
+    config: StarbaseDBConfiguration
+) {
+    yield 'SQLite format 3\0'
+    for (const { name: table } of tables) {
+        const schema = await executeOperation(
+            [
+                {
+                    sql: "SELECT sql FROM sqlite_master WHERE type='table' AND name=?;",
+                    params: [table],
+                },
+            ],
+            dataSource,
+            config
+        )
+        if (schema.length) {
+            yield `\n-- Table: ${table}\n${schema[0].sql};\n\n`
+        }
+        for await (const rows of tableBatches(table, dataSource, config)) {
+            let chunk = ''
+            for (const row of rows) {
+                const values = Object.values(row).map((value) =>
+                    typeof value === 'string'
+                        ? `'${value.replace(/'/g, "''")}'`
+                        : (value ?? 'NULL')
+                )
+                chunk += `INSERT INTO ${table} VALUES (${values.join(', ')});\n`
+            }
+            yield chunk
+        }
+        yield '\n'
+    }
+}
 
 export async function dumpDatabaseRoute(
     dataSource: DataSource,
@@ -15,55 +51,11 @@ export async function dumpDatabaseRoute(
             config
         )
 
-        const tables = tablesResult.map((row: any) => row.name)
-        let dumpContent = 'SQLite format 3\0' // SQLite file header
-
-        // Iterate through all tables
-        for (const table of tables) {
-            // Get table schema
-            const schemaResult = await executeOperation(
-                [
-                    {
-                        sql: `SELECT sql FROM sqlite_master WHERE type='table' AND name='${table}';`,
-                    },
-                ],
-                dataSource,
-                config
-            )
-
-            if (schemaResult.length) {
-                const schema = schemaResult[0].sql
-                dumpContent += `\n-- Table: ${table}\n${schema};\n\n`
-            }
-
-            // Get table data
-            const dataResult = await executeOperation(
-                [{ sql: `SELECT * FROM ${table};` }],
-                dataSource,
-                config
-            )
-
-            for (const row of dataResult) {
-                const values = Object.values(row).map((value) =>
-                    typeof value === 'string'
-                        ? `'${value.replace(/'/g, "''")}'`
-                        : value
-                )
-                dumpContent += `INSERT INTO ${table} VALUES (${values.join(', ')});\n`
-            }
-
-            dumpContent += '\n'
-        }
-
-        // Create a Blob from the dump content
-        const blob = new Blob([dumpContent], { type: 'application/x-sqlite3' })
-
-        const headers = new Headers({
-            'Content-Type': 'application/x-sqlite3',
-            'Content-Disposition': 'attachment; filename="database_dump.sql"',
-        })
-
-        return new Response(blob, { headers })
+        return createExportResponse(
+            dumpChunks(tablesResult, dataSource, config),
+            'database_dump.sql',
+            'application/x-sqlite3'
+        )
     } catch (error: any) {
         console.error('Database Dump Error:', error)
         return createResponse(undefined, 'Failed to create database dump', 500)

@@ -1,7 +1,18 @@
 import { getTableData, createExportResponse } from './index'
 import { createResponse } from '../utils'
-import { DataSource } from '../types'
+import { DataSource, QueryResult } from '../types'
 import { StarbaseDBConfiguration } from '../handler'
+
+async function* jsonChunks(data: AsyncIterable<QueryResult[]>) {
+    let first = true
+    for await (const rows of data) {
+        // Strip only the outer array brackets, retaining pretty printing.
+        const items = JSON.stringify(rows, null, 4).slice(1, -2)
+        yield (first ? '[' : ',') + items
+        first = false
+    }
+    yield first ? '[]' : '\n]'
+}
 
 export async function exportTableToJsonRoute(
     tableName: string,
@@ -19,11 +30,8 @@ export async function exportTableToJsonRoute(
             )
         }
 
-        // Convert the result to JSON
-        const jsonData = JSON.stringify(data, null, 4)
-
         return createExportResponse(
-            jsonData,
+            jsonChunks(data),
             `${tableName}_export.json`,
             'application/json'
         )

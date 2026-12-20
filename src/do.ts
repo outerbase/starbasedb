@@ -72,6 +72,7 @@ export class StarbaseDBDurableObject extends DurableObject {
             deleteAlarm: this.deleteAlarm.bind(this),
             getStatistics: this.getStatistics.bind(this),
             executeQuery: this.executeQuery.bind(this),
+            openCursor: this.openCursor.bind(this),
         }
     }
 
@@ -281,6 +282,30 @@ export class StarbaseDBDurableObject extends DurableObject {
         } catch (error) {
             console.error('SQL Execution Error:', error)
             throw error
+        }
+    }
+
+    // Keep the SQLite cursor in the object. Each RPC reads only one batch,
+    // allowing other requests to run between reads without re-scanning rows.
+    private async openCursor(opts: { sql: string; params?: unknown[] }) {
+        const cursor = await this.executeRawQuery(opts)
+        return () => {
+            const rows = []
+            let bytes = 0
+            // Limit both small rows and wide values. A single row can exceed
+            // the byte target and must still make progress.
+            while (rows.length < 512 && bytes < 256 * 1024) {
+                const row = cursor.next()
+                if (row.done) return { rows, done: true }
+                rows.push(row.value)
+                for (const value of Object.values(row.value)) {
+                    if (typeof value === 'string') bytes += value.length * 2
+                    else if (value instanceof ArrayBuffer)
+                        bytes += value.byteLength
+                    else bytes += 8
+                }
+            }
+            return { rows, done: false }
         }
     }
 
