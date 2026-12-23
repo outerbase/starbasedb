@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { LiteREST } from './index'
 import { createResponse } from '../utils'
 import { executeQuery, executeTransaction } from '../operation'
@@ -20,16 +20,15 @@ vi.mock('../utils', () => ({
     ),
 }))
 
-vi.mocked(executeTransaction).mockImplementation(async ({ queries }) => {
-    return [{ id: 1, name: 'Alice' }]
-})
-
 let mockDataSource: DataSource
 let mockConfig: StarbaseDBConfiguration
 let liteRest: LiteREST
 
 beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(executeQuery).mockResolvedValue([{ name: 'id', pk: 1 }])
+    vi.mocked(executeTransaction).mockResolvedValue([{ id: 1, name: 'Alice' }])
+    vi.spyOn(console, 'error').mockImplementation(() => {})
 
     mockDataSource = {
         source: 'external',
@@ -48,6 +47,10 @@ beforeEach(() => {
     }
 
     liteRest = new LiteREST(mockDataSource, mockConfig)
+})
+
+afterEach(() => {
+    vi.restoreAllMocks()
 })
 
 describe('LiteREST', () => {
@@ -74,6 +77,132 @@ describe('LiteREST', () => {
     })
 
     describe('handleRequest', () => {
+        it('rejects a missing table before querying the database', async () => {
+            const request = new Request('http://localhost/rest/')
+            await expect(liteRest.handleRequest(request)).rejects.toThrow(
+                'Expected a table name in the path'
+            )
+            expect(executeQuery).not.toHaveBeenCalled()
+            expect(executeTransaction).not.toHaveBeenCalled()
+        })
+
+        it('reports an unknown table when the select fails after an empty schema lookup', async () => {
+            vi.mocked(executeQuery).mockResolvedValueOnce([])
+            vi.mocked(executeTransaction).mockRejectedValueOnce(
+                new Error('no such table: main.missing')
+            )
+            const request = new Request('http://localhost/rest/main/missing')
+            const response = await liteRest.handleRequest(request)
+
+            expect(response.status).toBe(500)
+            expect(await response.json()).toEqual({
+                error: 'no such table: main.missing',
+            })
+        })
+
+        it('binds the path ID, list filters and pagination in SQL order', async () => {
+            vi.mocked(executeQuery).mockResolvedValueOnce([
+                { name: 'id', pk: 1 },
+                { name: 'name', pk: 0 },
+            ])
+            vi.mocked(executeTransaction).mockResolvedValueOnce([[]])
+            const request = new Request(
+                'http://localhost/rest/main/users/-1?name.in=Alice,%20Bob&sort_by=name&order=desc&limit=5&offset=10'
+            )
+            const response = await liteRest.handleRequest(request)
+
+            expect(response.status).toBe(200)
+            expect(await response.json()).toEqual({ result: [] })
+            expect(executeTransaction).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    queries: [
+                        {
+                            sql: 'SELECT * FROM main.users WHERE id = ? AND name IN (?, ?) ORDER BY name DESC LIMIT ? OFFSET ?',
+                            params: ['-1', 'Alice', 'Bob', 5, 10],
+                        },
+                    ],
+                })
+            )
+        })
+
+        it('uses both composite keys in the PATCH predicate and only updates non-key fields', async () => {
+            vi.mocked(executeQuery).mockResolvedValueOnce([
+                { name: 'user_id', pk: 1 },
+                { name: 'group_id', pk: 2 },
+            ])
+            vi.mocked(executeTransaction).mockResolvedValueOnce([])
+            const request = new Request('http://localhost/rest/main/members', {
+                method: 'PATCH',
+                body: JSON.stringify({
+                    group_id: 3,
+                    user_id: 7,
+                    nickname: null,
+                }),
+            })
+            const response = await liteRest.handleRequest(request)
+
+            expect(response.status).toBe(200)
+            expect(executeTransaction).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    queries: [
+                        {
+                            sql: 'UPDATE main.members SET nickname = ? WHERE user_id = ? AND group_id = ?',
+                            params: [null, 7, 3],
+                        },
+                    ],
+                })
+            )
+        })
+
+        it.each([
+            { method: 'POST', data: {}, error: 'No data provided' },
+            { method: 'PUT', data: {}, error: 'No data provided' },
+            { method: 'PATCH', data: {}, error: 'No data provided' },
+            {
+                method: 'PATCH',
+                data: { id: 1 },
+                error: 'No updatable data provided',
+            },
+        ])(
+            'rejects $method with $error before writing',
+            async ({ method, data, error }) => {
+                vi.mocked(executeQuery).mockResolvedValue([
+                    { name: 'id', pk: 1 },
+                ])
+                const response = await liteRest.handleRequest(
+                    new Request('http://localhost/rest/main/users/1', {
+                        method,
+                        body: JSON.stringify(data),
+                    })
+                )
+                expect(response.status).toBe(400)
+                expect(await response.json()).toEqual({ error })
+                expect(executeTransaction).not.toHaveBeenCalled()
+            }
+        )
+
+        it.each(['PATCH', 'PUT'])(
+            'returns the database error when a %s transaction fails',
+            async (method) => {
+                vi.mocked(executeQuery).mockResolvedValueOnce([
+                    { name: 'id', pk: 1 },
+                ])
+                vi.mocked(executeTransaction).mockRejectedValueOnce(
+                    new Error('Update failed')
+                )
+                const response = await liteRest.handleRequest(
+                    new Request('http://localhost/rest/main/users/1', {
+                        method,
+                        body: JSON.stringify({ name: 'Alice' }),
+                    })
+                )
+                expect(response.status).toBe(500)
+                expect(await response.json()).toEqual({
+                    error: 'Update failed',
+                })
+            }
+        )
+
         it('should return 405 for unsupported methods', async () => {
             const request = new Request('http://localhost/rest/main/users', {
                 method: 'OPTIONS',
@@ -98,9 +227,6 @@ describe('LiteREST', () => {
         })
 
         it('should return 500 for GET errors', async () => {
-            const consoleErrorMock = vi
-                .spyOn(console, 'error')
-                .mockImplementation(() => {})
             vi.mocked(executeQuery).mockRejectedValue(new Error('DB Error'))
 
             const request = new Request('http://localhost/rest/main/users', {
