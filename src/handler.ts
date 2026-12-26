@@ -6,7 +6,12 @@ import { DataSource } from './types'
 import { LiteREST } from './literest'
 import { executeQuery, executeTransaction } from './operation'
 import { createResponse, QueryRequest, QueryTransactionRequest } from './utils'
-import { dumpDatabaseRoute } from './export/dump'
+import {
+    dumpDatabaseRoute,
+    downloadDumpJobRoute,
+    getDumpJobStatusRoute,
+} from './export/dump'
+import { DumpBucketAdapter } from './export/dump-job'
 import { exportTableToJsonRoute } from './export/json'
 import { exportTableToCsvRoute } from './export/csv'
 import { importDumpRoute } from './import/dump'
@@ -47,16 +52,21 @@ export class StarbaseDB {
     private plugins: StarbasePlugin[]
     private initialized: boolean = false
     private app: StarbaseApp
+    private dumpBucket?: DumpBucketAdapter
 
     constructor(options: {
         dataSource: DataSource
         config: StarbaseDBConfiguration
         plugins?: StarbasePlugin[]
+        bindings?: {
+            dumpBucket?: DumpBucketAdapter
+        }
     }) {
         this.dataSource = options.dataSource
         this.config = options.config
         this.liteREST = new LiteREST(this.dataSource, this.config)
         this.plugins = options.plugins || []
+        this.dumpBucket = options.bindings?.dumpBucket
         this.app = new Hono<HonoContext>()
 
         if (
@@ -120,9 +130,46 @@ export class StarbaseDB {
         }
 
         if (this.getFeature('export')) {
-            this.app.get('/export/dump', this.isInternalSource, async () => {
-                return dumpDatabaseRoute(this.dataSource, this.config)
+            this.app.get('/export/dump', this.isInternalSource, async (c) => {
+                return dumpDatabaseRoute(
+                    this.dataSource,
+                    this.config,
+                    c.req.raw,
+                    { bucket: this.dumpBucket }
+                )
             })
+
+            this.app.post('/export/dump', this.isInternalSource, async (c) => {
+                return dumpDatabaseRoute(
+                    this.dataSource,
+                    this.config,
+                    c.req.raw,
+                    { bucket: this.dumpBucket }
+                )
+            })
+
+            this.app.get(
+                '/export/dump/:dumpId/download',
+                this.isInternalSource,
+                async (c) => {
+                    return downloadDumpJobRoute(
+                        c.req.param('dumpId'),
+                        this.dataSource,
+                        this.dumpBucket
+                    )
+                }
+            )
+
+            this.app.get(
+                '/export/dump/:dumpId',
+                this.isInternalSource,
+                async (c) => {
+                    return getDumpJobStatusRoute(
+                        c.req.param('dumpId'),
+                        this.dataSource
+                    )
+                }
+            )
 
             this.app.get(
                 '/export/json/:tableName',

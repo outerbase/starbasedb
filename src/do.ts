@@ -1,4 +1,13 @@
 import { DurableObject } from 'cloudflare:workers'
+import {
+    continueActiveDumpJob,
+    DumpBucketAdapter,
+    DumpJobFormat,
+    DumpStorageAdapter,
+    getDumpJob,
+    processDumpJobSlice,
+    startDumpJob,
+} from './export/dump-job'
 
 export class StarbaseDBDurableObject extends DurableObject {
     // Durable storage for the SQL database
@@ -9,6 +18,7 @@ export class StarbaseDBDurableObject extends DurableObject {
     public connections = new Map<string, WebSocket>()
     // Store the client auth token for requests back to our Worker
     private clientAuthToken: string
+    private workerEnv: Env
 
     /**
      * The constructor is invoked once upon creation of the Durable Object, i.e. the first call to
@@ -19,6 +29,7 @@ export class StarbaseDBDurableObject extends DurableObject {
      */
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env)
+        this.workerEnv = env
         this.clientAuthToken = env.CLIENT_AUTHORIZATION_TOKEN
         this.sql = ctx.storage.sql
         this.storage = ctx.storage
@@ -72,7 +83,80 @@ export class StarbaseDBDurableObject extends DurableObject {
             deleteAlarm: this.deleteAlarm.bind(this),
             getStatistics: this.getStatistics.bind(this),
             executeQuery: this.executeQuery.bind(this),
+            startDumpJob: this.startDumpJob.bind(this),
+            getDumpJob: this.getDumpJob.bind(this),
+            processDumpJob: this.processDumpJob.bind(this),
         }
+    }
+
+    private dumpStorage(): DumpStorageAdapter {
+        return {
+            get: async <T>(key: string) =>
+                (await this.storage.get<T>(key)) ?? undefined,
+            put: async (key: string, value: unknown) => {
+                await this.storage.put(key, value)
+            },
+            delete: async (keys: string | string[]) => {
+                await this.storage.delete(keys as any)
+            },
+            setAlarm: async (scheduledTime: number) => {
+                await this.setAlarm(scheduledTime)
+            },
+        }
+    }
+
+    private dumpQuery = async (sql: string, params?: unknown[]) => {
+        return (await this.executeQuery({
+            sql,
+            params,
+            isRaw: false,
+        })) as Record<string, unknown>[]
+    }
+
+    private dumpBucket(): DumpBucketAdapter | undefined {
+        return this.workerEnv?.DUMP_BUCKET as DumpBucketAdapter | undefined
+    }
+
+    public async startDumpJob(opts: {
+        format?: DumpJobFormat
+        tableName?: string
+        callbackUrl?: string
+    }) {
+        const bucket = this.dumpBucket()
+        if (!bucket) {
+            throw new Error(
+                'DUMP_BUCKET R2 binding is required for asynchronous dumps.'
+            )
+        }
+
+        return startDumpJob({
+            storage: this.dumpStorage(),
+            bucket,
+            query: this.dumpQuery,
+            format: opts.format,
+            tableName: opts.tableName,
+            callbackUrl: opts.callbackUrl,
+        })
+    }
+
+    public async getDumpJob(id: string) {
+        return getDumpJob(this.dumpStorage(), id)
+    }
+
+    public async processDumpJob(id?: string) {
+        const bucket = this.dumpBucket()
+        if (!bucket) {
+            throw new Error(
+                'DUMP_BUCKET R2 binding is required for asynchronous dumps.'
+            )
+        }
+
+        return processDumpJobSlice({
+            storage: this.dumpStorage(),
+            bucket,
+            query: this.dumpQuery,
+            jobId: id,
+        })
     }
 
     public async getAlarm(): Promise<number | null> {
@@ -105,6 +189,19 @@ export class StarbaseDBDurableObject extends DurableObject {
     }
 
     async alarm() {
+        let dumpStillRunning = false
+
+        try {
+            dumpStillRunning = await continueActiveDumpJob({
+                storage: this.dumpStorage(),
+                bucket: this.dumpBucket(),
+                query: this.dumpQuery,
+            })
+        } catch (error) {
+            console.error('Failed to continue dump job from alarm:', error)
+            dumpStillRunning = true
+        }
+
         try {
             // Fetch all the tasks that are marked to emit an event for this cycle.
             const task = (await this.executeQuery({
@@ -113,6 +210,9 @@ export class StarbaseDBDurableObject extends DurableObject {
             })) as Record<string, SqlStorageValue>[]
 
             if (!task.length) {
+                if (dumpStillRunning) {
+                    await this.setAlarm(Date.now() + 1000)
+                }
                 return
             }
 
@@ -144,6 +244,14 @@ export class StarbaseDBDurableObject extends DurableObject {
                 await this.setAlarm(Date.now() + 60000)
             } catch (retryError) {
                 console.error('Failed to set recovery alarm:', retryError)
+            }
+        }
+
+        if (dumpStillRunning) {
+            try {
+                await this.setAlarm(Date.now() + 1000)
+            } catch (retryError) {
+                console.error('Failed to reschedule dump alarm:', retryError)
             }
         }
     }

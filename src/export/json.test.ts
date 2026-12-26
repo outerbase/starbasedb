@@ -1,52 +1,27 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { exportTableToJsonRoute } from './json'
-import { getTableData, createExportResponse } from './index'
-import { createResponse } from '../utils'
+import { collectStreamText } from './stream'
+import { createSqliteTestContext } from './test-sqlite'
 import type { DataSource } from '../types'
 import type { StarbaseDBConfiguration } from '../handler'
 
-vi.mock('./index', () => ({
-    getTableData: vi.fn(),
-    createExportResponse: vi.fn(),
-}))
-
-vi.mock('../utils', () => ({
-    createResponse: vi.fn(
-        (data, message, status) =>
-            new Response(JSON.stringify({ result: data, error: message }), {
-                status,
-                headers: { 'Content-Type': 'application/json' },
-            })
-    ),
-}))
-
-let mockDataSource: DataSource
-let mockConfig: StarbaseDBConfiguration
-
-beforeEach(() => {
-    vi.clearAllMocks()
-
-    mockDataSource = {
-        source: 'external',
-        external: { dialect: 'sqlite' },
-        rpc: { executeQuery: vi.fn() },
-    } as any
-
-    mockConfig = {
-        outerbaseApiKey: 'mock-api-key',
-        role: 'admin',
-        features: { allowlist: true, rls: true, rest: true },
-    }
-})
-
 describe('JSON Export Module', () => {
-    it('should return a 404 response if table does not exist', async () => {
-        vi.mocked(getTableData).mockResolvedValue(null)
+    let db: ReturnType<typeof createSqliteTestContext>['db']
+    let dataSource: DataSource
+    let config: StarbaseDBConfiguration
 
+    beforeEach(() => {
+        const context = createSqliteTestContext()
+        db = context.db
+        dataSource = context.dataSource
+        config = context.config
+    })
+
+    it('should return a 404 response if table does not exist', async () => {
         const response = await exportTableToJsonRoute(
             'missing_table',
-            mockDataSource,
-            mockConfig
+            dataSource,
+            config
         )
 
         expect(response.status).toBe(404)
@@ -55,101 +30,93 @@ describe('JSON Export Module', () => {
     })
 
     it('should return a JSON file when table data exists', async () => {
-        const mockData = [
-            { id: 1, name: 'Alice' },
-            { id: 2, name: 'Bob' },
-        ]
-        vi.mocked(getTableData).mockResolvedValue(mockData)
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        db.exec(`
+            CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
+        `)
 
         const response = await exportTableToJsonRoute(
             'users',
-            mockDataSource,
-            mockConfig
+            dataSource,
+            config,
+            { sleep: async () => {} }
         )
 
-        expect(getTableData).toHaveBeenCalledWith(
-            'users',
-            mockDataSource,
-            mockConfig
-        )
-        expect(createExportResponse).toHaveBeenCalledWith(
-            JSON.stringify(mockData, null, 4),
-            'users_export.json',
-            'application/json'
-        )
         expect(response.headers.get('Content-Type')).toBe('application/json')
+        const json = await collectStreamText(
+            response.body as ReadableStream<Uint8Array>
+        )
+        expect(JSON.parse(json)).toEqual([
+            { id: 1, name: 'Alice' },
+            { id: 2, name: 'Bob' },
+        ])
+        expect(json).toBe(
+            JSON.stringify(
+                [
+                    { id: 1, name: 'Alice' },
+                    { id: 2, name: 'Bob' },
+                ],
+                null,
+                4
+            )
+        )
     })
 
     it('should return an empty JSON array when table has no data', async () => {
-        vi.mocked(getTableData).mockResolvedValue([])
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        db.exec(`CREATE TABLE empty_table (id INTEGER PRIMARY KEY);`)
 
         const response = await exportTableToJsonRoute(
             'empty_table',
-            mockDataSource,
-            mockConfig
+            dataSource,
+            config,
+            { sleep: async () => {} }
         )
 
-        expect(createExportResponse).toHaveBeenCalledWith(
-            '[]',
-            'empty_table_export.json',
-            'application/json'
+        const json = await collectStreamText(
+            response.body as ReadableStream<Uint8Array>
         )
-        expect(response.headers.get('Content-Type')).toBe('application/json')
+        expect(json).toBe('[]')
     })
 
     it('should escape special characters in JSON properly', async () => {
-        const specialCharsData = [
-            { id: 1, name: 'Sahithi "The Best"' },
-            { id: 2, description: 'New\nLine' },
-        ]
-        vi.mocked(getTableData).mockResolvedValue(specialCharsData)
-
-        vi.mocked(createExportResponse).mockReturnValue(
-            new Response('mocked-json-content', {
-                headers: { 'Content-Type': 'application/json' },
-            })
-        )
+        db.exec(`
+            CREATE TABLE special_chars (id INTEGER PRIMARY KEY, name TEXT, description TEXT);
+            INSERT INTO special_chars (id, name, description) VALUES (1, 'Sahithi "The Best"', NULL);
+            INSERT INTO special_chars (id, name, description) VALUES (2, NULL, 'New\nLine');
+        `)
 
         const response = await exportTableToJsonRoute(
             'special_chars',
-            mockDataSource,
-            mockConfig
+            dataSource,
+            config,
+            { sleep: async () => {} }
         )
-
-        expect(createExportResponse).toHaveBeenCalledWith(
-            JSON.stringify(specialCharsData, null, 4),
-            'special_chars_export.json',
-            'application/json'
+        const json = await collectStreamText(
+            response.body as ReadableStream<Uint8Array>
         )
-        expect(response.headers.get('Content-Type')).toBe('application/json')
+        expect(JSON.parse(json)).toEqual([
+            { id: 1, name: 'Sahithi "The Best"', description: null },
+            { id: 2, name: null, description: 'New\nLine' },
+        ])
     })
 
     it('should return a 500 response when an error occurs', async () => {
         const consoleErrorMock = vi
             .spyOn(console, 'error')
             .mockImplementation(() => {})
-        vi.mocked(getTableData).mockRejectedValue(new Error('Database Error'))
+        dataSource.rpc.executeQuery = vi
+            .fn()
+            .mockRejectedValue(new Error('Database Error')) as any
 
         const response = await exportTableToJsonRoute(
             'users',
-            mockDataSource,
-            mockConfig
+            dataSource,
+            config
         )
 
         expect(response.status).toBe(500)
         const jsonResponse = (await response.json()) as { error: string }
         expect(jsonResponse.error).toBe('Failed to export table to JSON')
+        consoleErrorMock.mockRestore()
     })
 })

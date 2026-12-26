@@ -56,6 +56,9 @@ export interface Env {
 
     HYPERDRIVE: Hyperdrive
 
+    // Optional R2 bucket used for asynchronous large database dumps
+    DUMP_BUCKET?: R2Bucket
+
     // ## DO NOT REMOVE: TEMPLATE INTERFACE ##
 }
 
@@ -232,6 +235,9 @@ export default {
                 dataSource,
                 config,
                 plugins,
+                bindings: {
+                    dumpBucket: env.DUMP_BUCKET,
+                },
             })
 
             const preAuthRequest = await starbase.handlePreAuth(request, ctx)
