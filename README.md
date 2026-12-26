@@ -233,7 +233,7 @@ window.onload = connectWebSocket
 ```
 
 <h3>SQL Dump</h3>
-You can request a `database_dump.sql` file that exports your database schema and data into a single file.
+You can request a `database_dump.sql` file that exports your database schema and data into a single file. Small dumps stream directly in the response. Larger databases can be exported asynchronously to R2.
 
 <pre>
 <code>
@@ -242,6 +242,17 @@ curl --location 'https://starbasedb.YOUR-ID-HERE.workers.dev/export/dump' \
 --output database_dump.sql
 </code>
 </pre>
+
+To force an asynchronous dump, bind an R2 bucket as `DUMP_BUCKET` and call:
+
+<pre>
+<code>
+curl --location --request POST 'https://starbasedb.YOUR-ID-HERE.workers.dev/export/dump?callbackUrl=https://example.com/dump-complete' \
+--header 'Authorization: Bearer ABC123'
+</code>
+</pre>
+
+The async response includes a dump id. Poll `/export/dump/{dumpId}` for status and download the finished file from `/export/dump/{dumpId}/download`. Completed objects are stored in R2 as `dump_YYYYMMDD-HHMMSS.sql`.
 
 <h3>JSON Data Export</h3>
 <pre>

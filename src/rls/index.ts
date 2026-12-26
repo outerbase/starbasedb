@@ -36,6 +36,20 @@ let policies: Policy[] = []
 // -> I say this because if an error occurs then it would entirely circumvent rules and over-expose data.
 // -> If they really don't want any rules to exist, remove this power-up
 
+function tableMatches(queryTable: string, policyTable: string): boolean {
+    if (!queryTable || !policyTable) return false
+    if (queryTable === policyTable) return true
+
+    const queryName = queryTable.includes('.')
+        ? queryTable.split('.').pop()
+        : queryTable
+    const policyName = policyTable.includes('.')
+        ? policyTable.split('.').pop()
+        : policyTable
+
+    return queryName === policyName
+}
+
 function normalizeIdentifier(name: string): string {
     if (!name) return name
     if (
@@ -263,22 +277,48 @@ function applyRLSToAst(ast: any): void {
         })
     } else {
         // SELECT or DELETE
-        tables =
-            ast.from?.map((fromTable: any) => {
+        tables = []
+        for (const fromTable of ast.from ?? []) {
+            if (fromTable?.table) {
                 let tableName = normalizeIdentifier(fromTable.table)
                 if (tableName.includes('.')) {
                     tableName = tableName.split('.')[1]
                 }
-                return tableName
-            }) || []
+                tables.push(tableName)
+            }
+
+            const joins = fromTable?.join
+                ? Array.isArray(fromTable.join)
+                    ? fromTable.join
+                    : [fromTable]
+                : []
+            for (const joinItem of joins) {
+                if (joinItem?.table) {
+                    let tableName = normalizeIdentifier(joinItem.table)
+                    if (tableName.includes('.')) {
+                        tableName = tableName.split('.')[1]
+                    }
+                    tables.push(tableName)
+                }
+            }
+        }
     }
 
     const restrictedTables = Object.keys(tablesWithRules)
 
     for (const table of tables) {
-        if (restrictedTables.includes(table)) {
-            const allowedActions = tablesWithRules[table]
-            if (!allowedActions.includes(statementType)) {
+        const restrictedTable = restrictedTables.find((restricted) =>
+            tableMatches(table, restricted)
+        )
+        if (restrictedTable) {
+            const allowedActions = tablesWithRules[restrictedTable]
+            const normalizedActions = allowedActions.map((action) =>
+                action.toUpperCase()
+            )
+            if (
+                !normalizedActions.includes(statementType) &&
+                !normalizedActions.includes('*')
+            ) {
                 throw new Error(
                     `Unauthorized access: No matching rules for ${statementType} on restricted table ${table}`
                 )
@@ -292,7 +332,9 @@ function applyRLSToAst(ast: any): void {
         )
         .forEach(({ action, condition }) => {
             const targetTable = normalizeIdentifier(condition.left.table)
-            const isTargetTable = tables.includes(targetTable)
+            const isTargetTable = tables.some((table) =>
+                tableMatches(table, targetTable)
+            )
 
             if (!isTargetTable) return
 
@@ -349,8 +391,10 @@ function applyRLSToAst(ast: any): void {
         })
 
     ast.from?.forEach((fromItem: any) => {
-        if (fromItem.expr && fromItem.expr.type === 'select') {
+        if (fromItem.expr?.type === 'select') {
             applyRLSToAst(fromItem.expr)
+        } else if (fromItem.expr?.ast) {
+            applyRLSToAst(fromItem.expr.ast)
         }
 
         // Handle both single join and array of joins

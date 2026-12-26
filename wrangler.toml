@@ -78,3 +78,9 @@ AUTH_JWKS_ENDPOINT = ""
 # [[hyperdrive]]
 # binding = "HYPERDRIVE"
 # id = ""
+
+# Optional R2 bucket for asynchronous dumps of large databases.
+# Required for dumps that exceed the synchronous Worker response window.
+# [[r2_buckets]]
+# binding = "DUMP_BUCKET"
+# bucket_name = "starbasedb-dumps"
