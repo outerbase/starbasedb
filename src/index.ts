@@ -55,6 +55,7 @@ export interface Env {
     AUTH_JWKS_ENDPOINT?: string
 
     HYPERDRIVE: Hyperdrive
+    DATABASE_DUMPS?: R2Bucket
 
     // ## DO NOT REMOVE: TEMPLATE INTERFACE ##
 }
@@ -187,6 +188,7 @@ export default {
             const config: StarbaseDBConfiguration = {
                 outerbaseApiKey: env.OUTERBASE_API_KEY,
                 role,
+                r2Bucket: env.DATABASE_DUMPS,
                 features: {
                     allowlist: env.ENABLE_ALLOWLIST,
                     rls: env.ENABLE_RLS,

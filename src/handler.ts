@@ -6,7 +6,12 @@ import { DataSource } from './types'
 import { LiteREST } from './literest'
 import { executeQuery, executeTransaction } from './operation'
 import { createResponse, QueryRequest, QueryTransactionRequest } from './utils'
-import { dumpDatabaseRoute } from './export/dump'
+import {
+    dumpDatabaseRoute,
+    dumpDatabaseStatusRoute,
+    startChunkedR2Dump,
+    R2BucketLike,
+} from './export/dump'
 import { exportTableToJsonRoute } from './export/json'
 import { exportTableToCsvRoute } from './export/csv'
 import { importDumpRoute } from './import/dump'
@@ -19,6 +24,7 @@ import { StarbasePlugin, StarbasePluginRegistry } from './plugin'
 export interface StarbaseDBConfiguration {
     outerbaseApiKey?: string
     role: 'admin' | 'client'
+    r2Bucket?: R2BucketLike
     features?: {
         allowlist?: boolean
         rls?: boolean
@@ -120,9 +126,104 @@ export class StarbaseDB {
         }
 
         if (this.getFeature('export')) {
-            this.app.get('/export/dump', this.isInternalSource, async () => {
-                return dumpDatabaseRoute(this.dataSource, this.config)
+            const parseDumpRequestOptions = (c: Context) => {
+                const url = new URL(c.req.url)
+                const mode = (
+                    url.searchParams.get('mode') ||
+                    url.searchParams.get('destination') ||
+                    ''
+                )
+                    .trim()
+                    .toLowerCase()
+                const callbackUrl =
+                    c.req.header('X-Callback-URL') ||
+                    url.searchParams.get('callbackUrl') ||
+                    undefined
+                const chunkSizeRaw = url.searchParams.get('chunkSize')
+                const chunkSize = chunkSizeRaw
+                    ? Number.parseInt(chunkSizeRaw, 10)
+                    : undefined
+                const keyPrefix = url.searchParams.get('keyPrefix') || undefined
+                return {
+                    useR2: mode === 'r2' || Boolean(callbackUrl),
+                    callbackUrl,
+                    chunkSize: Number.isFinite(chunkSize)
+                        ? chunkSize
+                        : undefined,
+                    keyPrefix,
+                }
+            }
+
+            const handleR2DumpRequest = async (c: Context) => {
+                if (!this.config.r2Bucket) {
+                    return createResponse(
+                        undefined,
+                        'R2 bucket binding (DATABASE_DUMPS) is not configured',
+                        400
+                    )
+                }
+                const opts = parseDumpRequestOptions(c)
+                const status = await startChunkedR2Dump(
+                    this.dataSource,
+                    this.config,
+                    {
+                        r2Bucket: this.config.r2Bucket,
+                        callbackUrl: opts.callbackUrl,
+                        chunkSize: opts.chunkSize,
+                        keyPrefix: opts.keyPrefix,
+                    }
+                )
+                return createResponse(
+                    status,
+                    undefined,
+                    status.status === 'in_progress' ? 202 : 200
+                )
+            }
+
+            this.app.get('/export/dump', this.isInternalSource, async (c) => {
+                const opts = parseDumpRequestOptions(c)
+                if (opts.useR2) {
+                    return handleR2DumpRequest(c)
+                }
+                return dumpDatabaseRoute(this.dataSource, this.config, {
+                    chunkSize: opts.chunkSize,
+                })
             })
+
+            this.app.post('/export/dump', this.isInternalSource, async (c) => {
+                const opts = parseDumpRequestOptions(c)
+                if (opts.useR2 || this.config.r2Bucket) {
+                    return handleR2DumpRequest(c)
+                }
+                return dumpDatabaseRoute(this.dataSource, this.config, {
+                    chunkSize: opts.chunkSize,
+                })
+            })
+
+            this.app.post(
+                '/export/dump/r2',
+                this.isInternalSource,
+                handleR2DumpRequest
+            )
+            this.app.post(
+                '/export/dump/chunked',
+                this.isInternalSource,
+                handleR2DumpRequest
+            )
+
+            this.app.get(
+                '/export/dump/status',
+                this.isInternalSource,
+                async (c) => {
+                    const url = new URL(c.req.url)
+                    const jobId = url.searchParams.get('jobId')
+                    return dumpDatabaseStatusRoute(
+                        this.dataSource,
+                        this.config,
+                        jobId
+                    )
+                }
+            )
 
             this.app.get(
                 '/export/json/:tableName',

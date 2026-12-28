@@ -78,3 +78,8 @@ AUTH_JWKS_ENDPOINT = ""
 # [[hyperdrive]]
 # binding = "HYPERDRIVE"
 # id = ""
+
+# Optional R2 bucket binding for large database dumps (>30s)
+# [[r2_buckets]]
+# binding = "DATABASE_DUMPS"
+# bucket_name = "starbasedb-dumps"
