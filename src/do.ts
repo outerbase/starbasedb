@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
+import { runDumpJobSlice, R2BucketLike } from './export/dump'
 
 export class StarbaseDBDurableObject extends DurableObject {
     // Durable storage for the SQL database
@@ -9,6 +10,7 @@ export class StarbaseDBDurableObject extends DurableObject {
     public connections = new Map<string, WebSocket>()
     // Store the client auth token for requests back to our Worker
     private clientAuthToken: string
+    private r2Bucket?: R2BucketLike
 
     /**
      * The constructor is invoked once upon creation of the Durable Object, i.e. the first call to
@@ -20,6 +22,7 @@ export class StarbaseDBDurableObject extends DurableObject {
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env)
         this.clientAuthToken = env.CLIENT_AUTHORIZATION_TOKEN
+        this.r2Bucket = (env as any)?.DATABASE_DUMPS
         this.sql = ctx.storage.sql
         this.storage = ctx.storage
 
@@ -104,7 +107,45 @@ export class StarbaseDBDurableObject extends DurableObject {
         return this.storage.deleteAlarm(options)
     }
 
+    private async resumePendingDumpJobs(): Promise<void> {
+        if (
+            !this.r2Bucket ||
+            typeof this.r2Bucket.resumeMultipartUpload !== 'function'
+        ) {
+            return
+        }
+        try {
+            const exists = (await this.executeQuery({
+                sql: "SELECT name FROM sqlite_master WHERE type='table' AND name='tmp_dump_jobs';",
+                isRaw: false,
+            })) as Record<string, SqlStorageValue>[]
+            if (!exists.length) {
+                return
+            }
+            const jobs = (await this.executeQuery({
+                sql: "SELECT job_id FROM tmp_dump_jobs WHERE status = 'in_progress' ORDER BY rowid ASC LIMIT 1;",
+                isRaw: false,
+            })) as Record<string, SqlStorageValue>[]
+            if (!jobs.length || !jobs[0].job_id) {
+                return
+            }
+            const rpc = this.init() as any
+            await runDumpJobSlice(
+                String(jobs[0].job_id),
+                { rpc, source: 'internal' },
+                { role: 'admin', r2Bucket: this.r2Bucket },
+                this.r2Bucket
+            )
+        } catch (dumpErr) {
+            console.error(
+                'Failed to resume pending database dump job:',
+                dumpErr
+            )
+        }
+    }
+
     async alarm() {
+        await this.resumePendingDumpJobs()
         try {
             // Fetch all the tasks that are marked to emit an event for this cycle.
             const task = (await this.executeQuery({

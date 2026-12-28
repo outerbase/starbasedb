@@ -3,28 +3,103 @@ import { DataSource } from '../types'
 import { executeOperation } from '../export'
 import { StarbaseDBConfiguration } from '../handler'
 
-function parseSqlStatements(sqlContent: string): string[] {
-    const lines = sqlContent.split('\n')
-    let currentStatement = ''
+export function parseSqlStatements(sqlContent: string): string[] {
     const statements: string[] = []
+    let current = ''
+    let inSingleQuote = false
+    let inDoubleQuote = false
+    let inLineComment = false
+    let inBlockComment = false
 
-    for (const line of lines) {
-        const trimmedLine = line.trim()
-        if (trimmedLine.startsWith('--') || trimmedLine === '') {
-            continue // Skip comments and empty lines
+    for (let i = 0; i < sqlContent.length; i++) {
+        const ch = sqlContent[i]
+        const next = i + 1 < sqlContent.length ? sqlContent[i + 1] : ''
+
+        if (inLineComment) {
+            if (ch === '\n') {
+                inLineComment = false
+                if (current.trim().length > 0) {
+                    current += '\n'
+                }
+            }
+            continue
         }
 
-        currentStatement += line + '\n'
-
-        if (trimmedLine.endsWith(';')) {
-            statements.push(currentStatement.trim())
-            currentStatement = ''
+        if (inBlockComment) {
+            if (ch === '*' && next === '/') {
+                inBlockComment = false
+                i++
+            }
+            continue
         }
+
+        if (!inSingleQuote && !inDoubleQuote) {
+            if (ch === '-' && next === '-') {
+                inLineComment = true
+                i++
+                continue
+            }
+            if (ch === '/' && next === '*') {
+                inBlockComment = true
+                i++
+                continue
+            }
+        }
+
+        if (inSingleQuote) {
+            current += ch
+            if (ch === "'") {
+                if (next === "'") {
+                    current += next
+                    i++
+                } else {
+                    inSingleQuote = false
+                }
+            }
+            continue
+        }
+
+        if (inDoubleQuote) {
+            current += ch
+            if (ch === '"') {
+                if (next === '"') {
+                    current += next
+                    i++
+                } else {
+                    inDoubleQuote = false
+                }
+            }
+            continue
+        }
+
+        if (ch === "'") {
+            inSingleQuote = true
+            current += ch
+            continue
+        }
+
+        if (ch === '"') {
+            inDoubleQuote = true
+            current += ch
+            continue
+        }
+
+        if (ch === ';') {
+            current += ch
+            const trimmed = current.trim()
+            if (trimmed.length > 0 && trimmed !== ';') {
+                statements.push(trimmed)
+            }
+            current = ''
+            continue
+        }
+
+        current += ch
     }
 
-    // Add any remaining statement without a semicolon
-    if (currentStatement.trim()) {
-        statements.push(currentStatement.trim())
+    const remaining = current.trim()
+    if (remaining.length > 0) {
+        statements.push(remaining)
     }
 
     return statements

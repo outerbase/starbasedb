@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { importDumpRoute } from './dump'
+import { importDumpRoute, parseSqlStatements } from './dump'
 import { createResponse } from '../utils'
 import { executeOperation } from '../export'
 import type { DataSource } from '../types'
@@ -210,5 +210,20 @@ describe('Import Dump Module', () => {
         )
 
         expect(response.status).toBe(207)
+    })
+
+    it('should preserve multi-line strings with semicolons and comments during SQL parsing', async () => {
+        const sql = [
+            'CREATE TABLE "users.table" (id INT, note TEXT);',
+            `INSERT INTO "users.table" VALUES (1, 'line1;\n-- keep comment\nline2 ''quoted'';\nline3');`,
+        ].join('\n')
+        const parsed = parseSqlStatements(sql)
+        expect(parsed).toHaveLength(2)
+        expect(parsed[0]).toBe(
+            'CREATE TABLE "users.table" (id INT, note TEXT);'
+        )
+        expect(parsed[1]).toContain(
+            "line1;\n-- keep comment\nline2 ''quoted'';\nline3"
+        )
     })
 })
